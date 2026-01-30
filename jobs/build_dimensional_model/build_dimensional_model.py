@@ -4,18 +4,26 @@ NYC Yellow Taxi Data - Build Dimensional Model PySpark Job
 This job reads raw layer Iceberg tables and builds a star schema dimensional model
 with one fact table (fact_trip) and six dimension tables.
 
-The job is idempotent - tables are dropped and recreated on each run.
+The job is idempotent using:
+- SCD Type 2 for dimension tables (tracks historical changes)
+- MERGE operations for fact table (prevents duplicates)
 
 Supports both local filesystem and Google Cloud Storage based on ENVIRONMENT variable.
 
 Dimensional Model:
-- fact_trip: Transaction fact table at trip grain
-- dim_location: Location dimension from taxi zone lookup
-- dim_date: Date dimension (generated)
-- dim_time: Time of day dimension (generated)
-- dim_vendor: Vendor dimension (static mapping)
-- dim_rate_code: Rate code dimension (static mapping)
-- dim_payment_type: Payment type dimension (static mapping)
+- fact_trip: Transaction fact table at trip grain (MERGE for deduplication)
+- dim_location: Location dimension from taxi zone lookup (SCD Type 2)
+- dim_date: Date dimension (generated, full rebuild)
+- dim_time: Time of day dimension (generated, full rebuild)
+- dim_vendor: Vendor dimension (SCD Type 2)
+- dim_rate_code: Rate code dimension (SCD Type 2)
+- dim_payment_type: Payment type dimension (SCD Type 2)
+
+SCD Type 2 Implementation:
+- effective_start_date: When this version became active
+- effective_end_date: When this version was superseded (NULL = current)
+- is_current: Flag for current record
+- row_hash: Hash of tracked attributes for change detection
 
 Environment Variables:
     ENVIRONMENT: One of 'local', 'dev', 'staging', 'prod' (default: 'local')
@@ -26,7 +34,9 @@ import argparse
 import logging
 import os
 import sys
+from dataclasses import dataclass
 from datetime import date, timedelta
+from typing import List
 
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql import functions as F
@@ -37,7 +47,6 @@ from pyspark.sql.types import (
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.storage_config import (
     get_storage_paths,
-    is_gcs_path,
     get_environment,
     Environment,
     configure_spark_for_gcs,
@@ -153,24 +162,267 @@ def assert_table_exists(spark: SparkSession, table_name: str) -> None:
         ) from exc
 
 
-def build_dim_location(spark: SparkSession) -> None:
+@dataclass
+class SCD2Stats:
+    """Statistics from an SCD Type 2 merge operation."""
+    inserted: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    total_current: int = 0
+
+
+@dataclass
+class MergeStats:
+    """Statistics from a MERGE operation."""
+    inserted: int = 0
+    updated: int = 0
+    total: int = 0
+
+
+def table_exists(spark: SparkSession, table_name: str) -> bool:
+    """Check if a table exists in the catalog."""
+    try:
+        spark.sql(f"DESCRIBE TABLE {table_name}")
+        return True
+    except Exception:
+        return False
+
+
+def table_has_scd2_columns(spark: SparkSession, table_name: str) -> bool:
+    """Check if a table has the SCD Type 2 columns (is_current, effective_start_date, etc.)."""
+    try:
+        schema_df = spark.sql(f"DESCRIBE TABLE {table_name}")
+        columns = [row["col_name"] for row in schema_df.collect()]
+        required_columns = {"is_current", "effective_start_date", "effective_end_date", "row_hash"}
+        return required_columns.issubset(set(columns))
+    except Exception:
+        return False
+
+
+def compute_row_hash(df: DataFrame, columns: List[str]) -> DataFrame:
     """
-    Build dim_location from taxi_zone_lookup.
+    Add a row_hash column computed from the specified columns.
+    
+    Args:
+        df: Source DataFrame
+        columns: List of column names to include in the hash
+        
+    Returns:
+        DataFrame with row_hash column added
+    """
+    hash_expr = F.sha2(
+        F.concat_ws("|", *[F.coalesce(F.col(c).cast("string"), F.lit("")) for c in columns]),
+        256
+    )
+    return df.withColumn("row_hash", hash_expr)
+
+
+def merge_scd2_dimension(
+    spark: SparkSession,
+    source_df: DataFrame,
+    table_name: str,
+    natural_key: str,
+    tracked_columns: List[str],
+    create_table_sql: str,
+) -> SCD2Stats:
+    """
+    Perform SCD Type 2 merge on a dimension table.
+    
+    This operation:
+    1. Creates the table if it doesn't exist
+    2. Expires changed records (sets is_current=false, effective_end_date=today)
+    3. Inserts new versions for changed records
+    4. Inserts new records for new natural keys
+    
+    Args:
+        spark: SparkSession instance
+        source_df: DataFrame with source data (must have natural_key and tracked columns)
+        table_name: Fully qualified table name
+        natural_key: Column name for the natural key
+        tracked_columns: List of column names to track for changes
+        create_table_sql: SQL to create the table if it doesn't exist
+        
+    Returns:
+        SCD2Stats with counts of inserted, updated, and unchanged records
+    """
+    stats = SCD2Stats()
+    
+    source_with_scd2 = source_df \
+        .withColumn("effective_start_date", F.current_date()) \
+        .withColumn("effective_end_date", F.lit(None).cast("date")) \
+        .withColumn("is_current", F.lit(True))
+    
+    source_with_scd2 = compute_row_hash(source_with_scd2, tracked_columns)
+    
+    source_view = f"source_{table_name.split('.')[-1]}"
+    source_with_scd2.createOrReplaceTempView(source_view)
+    
+    if not table_exists(spark, table_name):
+        logger.info(f"Creating new table: {table_name}")
+        spark.sql(create_table_sql)
+        
+        spark.sql(f"""
+            INSERT INTO {table_name}
+            SELECT * FROM {source_view}
+        """)
+        
+        stats.inserted = source_df.count()
+        stats.total_current = stats.inserted
+        logger.info(f"Inserted {stats.inserted} new records into {table_name}")
+        return stats
+    
+    if not table_has_scd2_columns(spark, table_name):
+        logger.warning(f"Table {table_name} exists but lacks SCD2 columns. Migrating schema...")
+        spark.sql(f"DROP TABLE {table_name}")
+        spark.sql(create_table_sql)
+        
+        spark.sql(f"""
+            INSERT INTO {table_name}
+            SELECT * FROM {source_view}
+        """)
+        
+        stats.inserted = source_df.count()
+        stats.total_current = stats.inserted
+        logger.info(f"Migrated table with {stats.inserted} records")
+        return stats
+    
+    before_current = spark.sql(
+        f"SELECT COUNT(*) FROM {table_name} WHERE is_current = true"
+    ).collect()[0][0]
+    
+    changed_keys_df = spark.sql(f"""
+        SELECT s.{natural_key}
+        FROM {source_view} s
+        JOIN {table_name} t ON s.{natural_key} = t.{natural_key}
+        WHERE t.is_current = true AND t.row_hash != s.row_hash
+    """)
+    changed_keys = [row[0] for row in changed_keys_df.collect()]
+    stats.updated = len(changed_keys)
+    
+    if changed_keys:
+        keys_list = ", ".join(str(k) for k in changed_keys)
+        spark.sql(f"""
+            UPDATE {table_name}
+            SET is_current = false, effective_end_date = current_date()
+            WHERE {natural_key} IN ({keys_list}) AND is_current = true
+        """)
+        logger.info(f"Expired {stats.updated} changed records")
+        
+        spark.sql(f"""
+            INSERT INTO {table_name}
+            SELECT * FROM {source_view}
+            WHERE {natural_key} IN ({keys_list})
+        """)
+        logger.info(f"Inserted {stats.updated} new versions for changed records")
+    
+    new_records_df = spark.sql(f"""
+        SELECT s.*
+        FROM {source_view} s
+        LEFT JOIN {table_name} t ON s.{natural_key} = t.{natural_key}
+        WHERE t.{natural_key} IS NULL
+    """)
+    new_count = new_records_df.count()
+    
+    if new_count > 0:
+        new_records_df.writeTo(table_name).append()
+        stats.inserted = new_count
+        logger.info(f"Inserted {stats.inserted} new records")
+    
+    stats.unchanged = before_current - stats.updated
+    stats.total_current = spark.sql(
+        f"SELECT COUNT(*) FROM {table_name} WHERE is_current = true"
+    ).collect()[0][0]
+    
+    return stats
+
+
+def merge_fact_table(
+    spark: SparkSession,
+    source_df: DataFrame,
+    table_name: str,
+    merge_key: str,
+    create_table_sql: str,
+    partition_col: str = None,
+) -> MergeStats:
+    """
+    Perform MERGE operation on a fact table to prevent duplicates.
+    
+    Args:
+        spark: SparkSession instance
+        source_df: DataFrame with source data
+        table_name: Fully qualified table name
+        merge_key: Column name for the merge key
+        create_table_sql: SQL to create the table if it doesn't exist
+        partition_col: Optional column name for partitioning
+        
+    Returns:
+        MergeStats with counts of inserted and updated records
+    """
+    stats = MergeStats()
+    
+    source_view = "source_fact_data"
+    source_df.createOrReplaceTempView(source_view)
+    
+    if not table_exists(spark, table_name):
+        logger.info(f"Creating new table: {table_name}")
+        
+        if partition_col:
+            source_df.writeTo(table_name) \
+                .partitionedBy(F.months(partition_col)) \
+                .using("iceberg") \
+                .create()
+        else:
+            source_df.writeTo(table_name).using("iceberg").create()
+        
+        stats.inserted = source_df.count()
+        stats.total = stats.inserted
+        logger.info(f"Inserted {stats.inserted:,} new records into {table_name}")
+        return stats
+    
+    before_count = spark.sql(f"SELECT COUNT(*) FROM {table_name}").collect()[0][0]
+    
+    logger.info(f"Executing MERGE INTO {table_name}")
+    spark.sql(f"""
+        MERGE INTO {table_name} AS target
+        USING {source_view} AS source
+        ON target.{merge_key} = source.{merge_key}
+        WHEN MATCHED THEN UPDATE SET *
+        WHEN NOT MATCHED THEN INSERT *
+    """)
+    
+    after_count = spark.sql(f"SELECT COUNT(*) FROM {table_name}").collect()[0][0]
+    
+    stats.inserted = after_count - before_count
+    stats.updated = source_df.count() - stats.inserted  # Approximate
+    stats.total = after_count
+    
+    logger.info(f"MERGE complete: ~{stats.inserted:,} inserted, ~{stats.updated:,} updated")
+    return stats
+
+
+def build_dim_location(spark: SparkSession) -> SCD2Stats:
+    """
+    Build dim_location from taxi_zone_lookup using SCD Type 2.
     
     Schema:
-    - location_key (INT): Primary key (same as LocationID)
+    - location_key (INT): Natural key (same as LocationID)
     - borough (STRING): NYC borough name
     - zone_name (STRING): Zone name
     - service_zone (STRING): Service zone type
+    - effective_start_date (DATE): When this version became active
+    - effective_end_date (DATE): When superseded (NULL = current)
+    - is_current (BOOLEAN): Flag for current record
+    - row_hash (STRING): Hash of tracked attributes
+    
+    Returns:
+        SCD2Stats with merge statistics
     """
-    logger.info("Building dim_location...")
+    logger.info("Building dim_location (SCD Type 2)...")
     
-    drop_table_if_exists(spark, DIM_LOCATION_TABLE)
+    assert_table_exists(spark, RAW_ZONE_TABLE)
     
-    spark.sql(f"""
-        CREATE TABLE {DIM_LOCATION_TABLE}
-        USING iceberg
-        AS SELECT
+    source_df = spark.sql(f"""
+        SELECT
             LocationID AS location_key,
             Borough AS borough,
             Zone AS zone_name,
@@ -178,13 +430,39 @@ def build_dim_location(spark: SparkSession) -> None:
         FROM {RAW_ZONE_TABLE}
     """)
     
-    spark.sql(f"""
-        INSERT INTO {DIM_LOCATION_TABLE}
-        VALUES (-1, 'Unknown', 'Unknown', 'Unknown')
-    """)
+    unknown_record = spark.createDataFrame(
+        [(-1, "Unknown", "Unknown", "Unknown")],
+        ["location_key", "borough", "zone_name", "service_zone"]
+    )
+    source_df = source_df.union(unknown_record)
     
-    count = spark.sql(f"SELECT COUNT(*) FROM {DIM_LOCATION_TABLE}").collect()[0][0]
-    logger.info(f"dim_location created with {count} rows")
+    tracked_columns = ["borough", "zone_name", "service_zone"]
+    
+    create_table_sql = f"""
+        CREATE TABLE {DIM_LOCATION_TABLE} (
+            location_key INT,
+            borough STRING,
+            zone_name STRING,
+            service_zone STRING,
+            effective_start_date DATE,
+            effective_end_date DATE,
+            is_current BOOLEAN,
+            row_hash STRING
+        ) USING iceberg
+    """
+    
+    stats = merge_scd2_dimension(
+        spark=spark,
+        source_df=source_df,
+        table_name=DIM_LOCATION_TABLE,
+        natural_key="location_key",
+        tracked_columns=tracked_columns,
+        create_table_sql=create_table_sql,
+    )
+    
+    logger.info(f"dim_location: {stats.total_current} current rows "
+                f"(inserted={stats.inserted}, updated={stats.updated}, unchanged={stats.unchanged})")
+    return stats
 
 
 def build_dim_date(spark: SparkSession) -> None:
@@ -214,7 +492,7 @@ def build_dim_date(spark: SparkSession) -> None:
     current_date = start_date
     while current_date <= end_date:
         date_key = int(current_date.strftime("%Y%m%d"))
-        day_of_week = current_date.isoweekday() % 7 + 1  # 1=Sunday, 7=Saturday
+        day_of_week = current_date.isoweekday() % 7 + 1
         is_weekend = day_of_week in (1, 7)
         day_names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
         month_names = ["", "January", "February", "March", "April", "May", "June",
@@ -307,17 +585,22 @@ def build_dim_time(spark: SparkSession) -> None:
     logger.info(f"dim_time created with {count} rows")
 
 
-def build_dim_vendor(spark: SparkSession) -> None:
+def build_dim_vendor(spark: SparkSession) -> SCD2Stats:
     """
-    Build dim_vendor - vendor dimension from static mapping.
+    Build dim_vendor - vendor dimension from static mapping using SCD Type 2.
     
     Schema:
-    - vendor_key (INT): Primary key
+    - vendor_key (INT): Natural key
     - vendor_name (STRING): Vendor name
-    """
-    logger.info("Building dim_vendor...")
+    - effective_start_date (DATE): When this version became active
+    - effective_end_date (DATE): When superseded (NULL = current)
+    - is_current (BOOLEAN): Flag for current record
+    - row_hash (STRING): Hash of tracked attributes
     
-    drop_table_if_exists(spark, DIM_VENDOR_TABLE)
+    Returns:
+        SCD2Stats with merge statistics
+    """
+    logger.info("Building dim_vendor (SCD Type 2)...")
     
     vendor_list = [(k, v) for k, v in VENDORS.items()]
     
@@ -326,24 +609,51 @@ def build_dim_vendor(spark: SparkSession) -> None:
         StructField("vendor_name", StringType(), False),
     ])
     
-    df = spark.createDataFrame(vendor_list, schema)
-    df.writeTo(DIM_VENDOR_TABLE).using("iceberg").create()
+    source_df = spark.createDataFrame(vendor_list, schema)
     
-    count = spark.sql(f"SELECT COUNT(*) FROM {DIM_VENDOR_TABLE}").collect()[0][0]
-    logger.info(f"dim_vendor created with {count} rows")
-
-
-def build_dim_rate_code(spark: SparkSession) -> None:
+    tracked_columns = ["vendor_name"]
+    
+    create_table_sql = f"""
+        CREATE TABLE {DIM_VENDOR_TABLE} (
+            vendor_key INT,
+            vendor_name STRING,
+            effective_start_date DATE,
+            effective_end_date DATE,
+            is_current BOOLEAN,
+            row_hash STRING
+        ) USING iceberg
     """
-    Build dim_rate_code - rate code dimension from static mapping.
+    
+    stats = merge_scd2_dimension(
+        spark=spark,
+        source_df=source_df,
+        table_name=DIM_VENDOR_TABLE,
+        natural_key="vendor_key",
+        tracked_columns=tracked_columns,
+        create_table_sql=create_table_sql,
+    )
+    
+    logger.info(f"dim_vendor: {stats.total_current} current rows "
+                f"(inserted={stats.inserted}, updated={stats.updated}, unchanged={stats.unchanged})")
+    return stats
+
+
+def build_dim_rate_code(spark: SparkSession) -> SCD2Stats:
+    """
+    Build dim_rate_code - rate code dimension from static mapping using SCD Type 2.
     
     Schema:
-    - rate_code_key (INT): Primary key
+    - rate_code_key (INT): Natural key
     - rate_code_name (STRING): Rate code description
-    """
-    logger.info("Building dim_rate_code...")
+    - effective_start_date (DATE): When this version became active
+    - effective_end_date (DATE): When superseded (NULL = current)
+    - is_current (BOOLEAN): Flag for current record
+    - row_hash (STRING): Hash of tracked attributes
     
-    drop_table_if_exists(spark, DIM_RATE_CODE_TABLE)
+    Returns:
+        SCD2Stats with merge statistics
+    """
+    logger.info("Building dim_rate_code (SCD Type 2)...")
     
     rate_code_list = [(k, v) for k, v in RATE_CODES.items()]
     
@@ -352,24 +662,51 @@ def build_dim_rate_code(spark: SparkSession) -> None:
         StructField("rate_code_name", StringType(), False),
     ])
     
-    df = spark.createDataFrame(rate_code_list, schema)
-    df.writeTo(DIM_RATE_CODE_TABLE).using("iceberg").create()
+    source_df = spark.createDataFrame(rate_code_list, schema)
     
-    count = spark.sql(f"SELECT COUNT(*) FROM {DIM_RATE_CODE_TABLE}").collect()[0][0]
-    logger.info(f"dim_rate_code created with {count} rows")
-
-
-def build_dim_payment_type(spark: SparkSession) -> None:
+    tracked_columns = ["rate_code_name"]
+    
+    create_table_sql = f"""
+        CREATE TABLE {DIM_RATE_CODE_TABLE} (
+            rate_code_key INT,
+            rate_code_name STRING,
+            effective_start_date DATE,
+            effective_end_date DATE,
+            is_current BOOLEAN,
+            row_hash STRING
+        ) USING iceberg
     """
-    Build dim_payment_type - payment type dimension from static mapping.
+    
+    stats = merge_scd2_dimension(
+        spark=spark,
+        source_df=source_df,
+        table_name=DIM_RATE_CODE_TABLE,
+        natural_key="rate_code_key",
+        tracked_columns=tracked_columns,
+        create_table_sql=create_table_sql,
+    )
+    
+    logger.info(f"dim_rate_code: {stats.total_current} current rows "
+                f"(inserted={stats.inserted}, updated={stats.updated}, unchanged={stats.unchanged})")
+    return stats
+
+
+def build_dim_payment_type(spark: SparkSession) -> SCD2Stats:
+    """
+    Build dim_payment_type - payment type dimension from static mapping using SCD Type 2.
     
     Schema:
-    - payment_type_key (INT): Primary key
+    - payment_type_key (INT): Natural key
     - payment_type_name (STRING): Payment type description
-    """
-    logger.info("Building dim_payment_type...")
+    - effective_start_date (DATE): When this version became active
+    - effective_end_date (DATE): When superseded (NULL = current)
+    - is_current (BOOLEAN): Flag for current record
+    - row_hash (STRING): Hash of tracked attributes
     
-    drop_table_if_exists(spark, DIM_PAYMENT_TYPE_TABLE)
+    Returns:
+        SCD2Stats with merge statistics
+    """
+    logger.info("Building dim_payment_type (SCD Type 2)...")
     
     payment_type_list = [(k, v) for k, v in PAYMENT_TYPES.items()]
     
@@ -378,16 +715,41 @@ def build_dim_payment_type(spark: SparkSession) -> None:
         StructField("payment_type_name", StringType(), False),
     ])
     
-    df = spark.createDataFrame(payment_type_list, schema)
-    df.writeTo(DIM_PAYMENT_TYPE_TABLE).using("iceberg").create()
+    source_df = spark.createDataFrame(payment_type_list, schema)
     
-    count = spark.sql(f"SELECT COUNT(*) FROM {DIM_PAYMENT_TYPE_TABLE}").collect()[0][0]
-    logger.info(f"dim_payment_type created with {count} rows")
-
-
-def build_fact_trip(spark: SparkSession) -> None:
+    tracked_columns = ["payment_type_name"]
+    
+    create_table_sql = f"""
+        CREATE TABLE {DIM_PAYMENT_TYPE_TABLE} (
+            payment_type_key INT,
+            payment_type_name STRING,
+            effective_start_date DATE,
+            effective_end_date DATE,
+            is_current BOOLEAN,
+            row_hash STRING
+        ) USING iceberg
     """
-    Build fact_trip - transaction fact table at trip grain.
+    
+    stats = merge_scd2_dimension(
+        spark=spark,
+        source_df=source_df,
+        table_name=DIM_PAYMENT_TYPE_TABLE,
+        natural_key="payment_type_key",
+        tracked_columns=tracked_columns,
+        create_table_sql=create_table_sql,
+    )
+    
+    logger.info(f"dim_payment_type: {stats.total_current} current rows "
+                f"(inserted={stats.inserted}, updated={stats.updated}, unchanged={stats.unchanged})")
+    return stats
+
+
+def build_fact_trip(spark: SparkSession) -> MergeStats:
+    """
+    Build fact_trip - transaction fact table at trip grain using MERGE.
+    
+    Uses MERGE to prevent duplicate records when re-running the job.
+    The trip_key is computed as a hash of natural keys for deduplication.
     
     Applies data quality filters:
     - Excludes NULL timestamps
@@ -400,17 +762,14 @@ def build_fact_trip(spark: SparkSession) -> None:
     - Extract date/time keys
     - Handle unknown dimension values with -1
     
-    Note: Reads from the raw Iceberg table.
+    Returns:
+        MergeStats with merge statistics
     """
-    logger.info("Building fact_trip...")
-    
-    drop_table_if_exists(spark, FACT_TRIP_TABLE)
+    logger.info("Building fact_trip (MERGE)...")
     
     assert_table_exists(spark, RAW_TRIP_TABLE)
     logger.info(f"Reading from Iceberg table: {RAW_TRIP_TABLE}")
     raw_df = spark.table(RAW_TRIP_TABLE)
-
-    from pyspark.sql import functions as F
 
     fact_df = raw_df \
         .filter(F.col("tpep_pickup_datetime").isNotNull()) \
@@ -460,14 +819,18 @@ def build_fact_trip(spark: SparkSession) -> None:
             F.col("tpep_dropoff_datetime").alias("dropoff_datetime")
         )
     
-    logger.info("Writing fact_trip to Iceberg...")
-    fact_df.writeTo(FACT_TRIP_TABLE) \
-        .partitionedBy(F.months("pickup_datetime")) \
-        .using("iceberg") \
-        .create()
+    stats = merge_fact_table(
+        spark=spark,
+        source_df=fact_df,
+        table_name=FACT_TRIP_TABLE,
+        merge_key="trip_key",
+        create_table_sql=None,
+        partition_col="pickup_datetime",
+    )
     
-    count = spark.sql(f"SELECT COUNT(*) FROM {FACT_TRIP_TABLE}").collect()[0][0]
-    logger.info(f"fact_trip created with {count:,} rows")
+    logger.info(f"fact_trip: {stats.total:,} total rows "
+                f"(inserted={stats.inserted:,}, updated={stats.updated:,})")
+    return stats
 
 
 def log_data_quality_summary(spark: SparkSession) -> None:
@@ -478,32 +841,52 @@ def log_data_quality_summary(spark: SparkSession) -> None:
     
     raw_count = spark.sql(f"SELECT COUNT(*) FROM {RAW_TRIP_TABLE}").collect()[0][0]
     fact_count = spark.sql(f"SELECT COUNT(*) FROM {FACT_TRIP_TABLE}").collect()[0][0]
-    filtered_count = raw_count - fact_count
     
     logger.info(f"Raw trip records: {raw_count:,}")
     logger.info(f"Fact table records: {fact_count:,}")
-    logger.info(f"Filtered records: {filtered_count:,} ({100*filtered_count/raw_count:.2f}%)")
+    
+    if raw_count > fact_count:
+        filtered_count = raw_count - fact_count
+        logger.info(f"Filtered records: {filtered_count:,} ({100*filtered_count/raw_count:.2f}%)")
+    else:
+        logger.info("Note: Fact table may contain records from previous runs (incremental)")
 
 
 def log_dimensional_model_summary(spark: SparkSession) -> None:
-    """Log summary of all dimensional model tables."""
+    """Log summary of all dimensional model tables including SCD Type 2 statistics."""
     logger.info("=" * 60)
     logger.info("Dimensional Model Summary")
     logger.info("=" * 60)
     
-    tables = [
+    scd2_tables = [
         ("dim_location", DIM_LOCATION_TABLE),
-        ("dim_date", DIM_DATE_TABLE),
-        ("dim_time", DIM_TIME_TABLE),
         ("dim_vendor", DIM_VENDOR_TABLE),
         ("dim_rate_code", DIM_RATE_CODE_TABLE),
         ("dim_payment_type", DIM_PAYMENT_TYPE_TABLE),
-        ("fact_trip", FACT_TRIP_TABLE),
     ]
     
-    for name, full_name in tables:
+    logger.info("SCD Type 2 Dimensions:")
+    for name, full_name in scd2_tables:
+        total = spark.sql(f"SELECT COUNT(*) FROM {full_name}").collect()[0][0]
+        current = spark.sql(
+            f"SELECT COUNT(*) FROM {full_name} WHERE is_current = true"
+        ).collect()[0][0]
+        historical = total - current
+        logger.info(f"  {name}: {total:,} total ({current:,} current, {historical:,} historical)")
+    
+    static_tables = [
+        ("dim_date", DIM_DATE_TABLE),
+        ("dim_time", DIM_TIME_TABLE),
+    ]
+    
+    logger.info("Static Dimensions:")
+    for name, full_name in static_tables:
         count = spark.sql(f"SELECT COUNT(*) FROM {full_name}").collect()[0][0]
         logger.info(f"  {name}: {count:,} rows")
+    
+    logger.info("Fact Tables:")
+    fact_count = spark.sql(f"SELECT COUNT(*) FROM {FACT_TRIP_TABLE}").collect()[0][0]
+    logger.info(f"  fact_trip: {fact_count:,} rows")
 
 
 def parse_args() -> argparse.Namespace:
@@ -544,6 +927,7 @@ def main():
     logger.info(f"Environment: {env.value}")
     logger.info(f"Raw warehouse: {args.raw_warehouse}")
     logger.info(f"Dimensional warehouse: {args.dimensional_warehouse}")
+    logger.info("Using SCD Type 2 for dimensions, MERGE for facts")
     
     spark = create_spark_session(args.raw_warehouse, args.dimensional_warehouse)
     spark.conf.set("spark.sql.parquet.enableVectorizedReader", "false")
@@ -554,24 +938,37 @@ def main():
         create_database(spark)
 
         logger.info("-" * 60)
-        logger.info("Building Dimension Tables")
+        logger.info("Building Dimension Tables (SCD Type 2)")
         logger.info("-" * 60)
         
-        build_dim_location(spark)
+        dim_location_stats = build_dim_location(spark)
+        dim_vendor_stats = build_dim_vendor(spark)
+        dim_rate_code_stats = build_dim_rate_code(spark)
+        dim_payment_type_stats = build_dim_payment_type(spark)
+        
         build_dim_date(spark)
         build_dim_time(spark)
-        build_dim_vendor(spark)
-        build_dim_rate_code(spark)
-        build_dim_payment_type(spark)
 
         logger.info("-" * 60)
-        logger.info("Building Fact Table")
+        logger.info("Building Fact Table (MERGE)")
         logger.info("-" * 60)
         
-        build_fact_trip(spark)
+        fact_trip_stats = build_fact_trip(spark)
 
         log_data_quality_summary(spark)
         log_dimensional_model_summary(spark)
+        
+        logger.info("=" * 60)
+        logger.info("Merge Operation Summary")
+        logger.info("=" * 60)
+        total_dim_inserts = (dim_location_stats.inserted + dim_vendor_stats.inserted + 
+                            dim_rate_code_stats.inserted + dim_payment_type_stats.inserted)
+        total_dim_updates = (dim_location_stats.updated + dim_vendor_stats.updated + 
+                            dim_rate_code_stats.updated + dim_payment_type_stats.updated)
+        logger.info(f"Dimension tables: {total_dim_inserts} new records, "
+                   f"{total_dim_updates} version updates")
+        logger.info(f"Fact table: {fact_trip_stats.inserted:,} inserted, "
+                   f"{fact_trip_stats.updated:,} updated")
         
         logger.info("=" * 60)
         logger.info("Dimensional model build completed successfully!")
