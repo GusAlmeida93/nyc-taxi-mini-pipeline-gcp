@@ -1,0 +1,97 @@
+services:
+  ingest-taxi-data:
+    build:
+      context: ./jobs
+      dockerfile: ingest_taxi_data/Dockerfile
+    volumes:
+      - ./data/landing/trip-data:/app/data/landing/trip-data
+    command: ["--dates", "2024-01,2024-02,2024-03,2024-04,2024-05,2024-06,2024-07,2024-08,2024-09,2024-10,2024-11,2024-12"]
+
+  ingest-taxi-zone-lookup:
+    build:
+      context: ./jobs
+      dockerfile: ingest_taxi_zone_lookup/Dockerfile
+    volumes:
+      - ./data/landing/taxi-zone-lookup:/app/data/landing/taxi-zone-lookup
+
+  load-raw-trip-data:
+    build:
+      context: ./jobs
+      dockerfile: load_raw_trip_data/Dockerfile
+    platform: linux/amd64
+    volumes:
+      - ./data/landing/trip-data:/app/data/landing/trip-data:ro
+      - ./data/raw:/app/data/raw
+    deploy:
+      resources:
+        limits:
+          memory: 10g
+
+  load-raw-taxi-zone-lookup:
+    build:
+      context: ./jobs
+      dockerfile: load_raw_taxi_zone_lookup/Dockerfile
+    volumes:
+      - ./data/landing/taxi-zone-lookup:/app/data/landing/taxi-zone-lookup:ro
+      - ./data/raw:/app/data/raw
+
+  build-dimensional-model:
+    build:
+      context: ./jobs
+      dockerfile: build_dimensional_model/Dockerfile
+    platform: linux/amd64
+    volumes:
+      - ./data/landing/trip-data:/app/data/landing/trip-data:ro
+      - ./data/raw:/app/data/raw:ro
+      - ./data/dimensional:/app/data/dimensional
+    deploy:
+      resources:
+        limits:
+          memory: 10g
+
+  load-yugabytedb:
+    build:
+      context: ./jobs
+      dockerfile: load_yugabytedb/Dockerfile
+    platform: linux/amd64
+    volumes:
+      - ./data/dimensional:/app/data/dimensional:ro
+    depends_on:
+      yugabytedb:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 10g
+
+  yugabytedb:
+    image: yugabytedb/yugabyte:2.21.1.0-b271
+    container_name: yugabytedb
+    command: >
+      bin/yugabyted start
+      --daemon=false
+    ports:
+      - "5433:5433"    # YSQL (PostgreSQL-compatible)
+      - "9042:9042"    # YCQL (Cassandra-compatible)
+      - "7001:7000"    # YB-Master HTTP (remapped from 7000)
+      - "9000:9000"    # YB-TServer HTTP
+      - "15433:15433"  # YugabyteDB UI
+    volumes:
+      - yugabyte_data:/home/yugabyte/yb_data
+    environment:
+      - YSQL_USER=yugabyte
+      - YSQL_PASSWORD=yugabyte
+      - YSQL_DB=nyc_taxi
+    healthcheck:
+      test: ["CMD-SHELL", "HOST_IP=$$(hostname -i | awk '{print $1}'); PGPASSWORD=$$YSQL_PASSWORD /home/yugabyte/bin/ysqlsh -h $$HOST_IP -p 5433 -U $$YSQL_USER -d $$YSQL_DB -c 'SELECT 1' >/dev/null 2>&1 || PGPASSWORD=$$YSQL_PASSWORD /home/yugabyte/bin/ysqlsh -h $$HOST_IP -p 5433 -U $$YSQL_USER -d yugabyte -c 'SELECT 1' >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 90s
+    deploy:
+      resources:
+        limits:
+          memory: 4g
+
+volumes:
+  yugabyte_data:
