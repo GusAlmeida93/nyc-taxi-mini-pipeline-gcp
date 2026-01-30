@@ -190,6 +190,10 @@ erDiagram
         string borough
         string zone_name
         string service_zone
+        date effective_start_date
+        date effective_end_date
+        boolean is_current
+        string row_hash
     }
 
     dim_date_pu {
@@ -211,16 +215,28 @@ erDiagram
     dim_vendor {
         int vendor_key PK
         string vendor_name
+        date effective_start_date
+        date effective_end_date
+        boolean is_current
+        string row_hash
     }
 
     dim_rate_code {
         int rate_code_key PK
         string rate_code_name
+        date effective_start_date
+        date effective_end_date
+        boolean is_current
+        string row_hash
     }
 
     dim_payment_type {
         int payment_type_key PK
         string payment_type_name
+        date effective_start_date
+        date effective_end_date
+        boolean is_current
+        string row_hash
     }
 ```
 
@@ -228,13 +244,13 @@ erDiagram
 
 | Table | Rows | Description |
 |-------|------|-------------|
-| `fact_trip` | ~40M | Transaction fact table, one row per trip |
-| `dim_location` | 266 | NYC taxi zones (role-playing for pickup/dropoff) |
+| `fact_trip` | ~40M | Transaction fact table, one row per trip (MERGE) |
+| `dim_location` | 266+ | NYC taxi zones - SCD Type 2 |
 | `dim_date` | 430 | Calendar dimension (Dec 2023 - Feb 2025) |
 | `dim_time` | 25 | Time of day (24 hours + unknown) |
-| `dim_vendor` | 5 | Taxi technology providers |
-| `dim_rate_code` | 8 | Fare rate codes |
-| `dim_payment_type` | 8 | Payment methods |
+| `dim_vendor` | 5+ | Taxi technology providers - SCD Type 2 |
+| `dim_rate_code` | 8+ | Fare rate codes - SCD Type 2 |
+| `dim_payment_type` | 8+ | Payment methods - SCD Type 2 |
 
 ### Partitioning
 
@@ -298,12 +314,23 @@ Additionally, source data is deduplicated on merge keys before the MERGE operati
 source_df = source_df.dropDuplicates(merge_keys)
 ```
 
-**Curated Layer (CTAS):**
+**Curated Layer (SCD Type 2 + MERGE):**
 
-The dimensional model uses a CTAS (Create Table As Select) approach:
-- Tables are dropped and recreated on each run
-- Full rebuild ensures data consistency
-- Appropriate for batch processing of historical data
+The dimensional model uses incremental updates:
+
+*Dimension Tables (SCD Type 2):*
+- Tracks historical changes with effective dates
+- New records are inserted; changed records are versioned
+- Columns: `effective_start_date`, `effective_end_date`, `is_current`, `row_hash`
+- Affected: dim_location, dim_vendor, dim_rate_code, dim_payment_type
+
+*Fact Table (MERGE):*
+- Uses MERGE INTO to prevent duplicates
+- Matches on `trip_key` (hash of natural keys)
+- Updates existing records, inserts new ones
+
+*Static Dimensions (Full Rebuild):*
+- dim_date and dim_time are regenerated each run
 
 ### Data Quality Filters
 
@@ -524,16 +551,12 @@ For complete infrastructure documentation, see [docs/TERRAFORM_ARCHITECTURE.md](
 
 ### Current Limitations
 
-- **Full Rebuild Required:** The CTAS approach for the dimensional model requires a complete rebuild on each run, which may be slow for very large datasets
-- **No SCD Tracking:** Dimension tables use Type 1 SCD (overwrite only) - no historical tracking of dimension changes
 - **Yellow Taxi Only:** Currently limited to Yellow Taxi data; Green Taxi and FHV data not supported
 - **Batch Processing:** No real-time or streaming ingestion capability
 - **Local Memory Requirements:** Local Docker runs require significant memory (~16GB) for processing all 12 months
 
 ### Future Improvements
 
-- **Incremental Processing:** Implement incremental updates to the dimensional model using Iceberg's MERGE capabilities
-- **SCD Type 2:** Add slowly changing dimension tracking for historical analysis
 - **Additional Datasets:** Support for Green Taxi and For-Hire Vehicle (FHV) trip data
 - **Data Quality:** Integrate Great Expectations for automated data quality monitoring
 - **Visualization:** Add Looker or Apache Superset dashboards

@@ -59,6 +59,10 @@ erDiagram
         string borough
         string zone_name
         string service_zone
+        date effective_start_date
+        date effective_end_date
+        boolean is_current
+        string row_hash
     }
 
     dim_date_pu {
@@ -84,16 +88,28 @@ erDiagram
     dim_vendor {
         int vendor_key PK
         string vendor_name
+        date effective_start_date
+        date effective_end_date
+        boolean is_current
+        string row_hash
     }
 
     dim_rate_code {
         int rate_code_key PK
         string rate_code_name
+        date effective_start_date
+        date effective_end_date
+        boolean is_current
+        string row_hash
     }
 
     dim_payment_type {
         int payment_type_key PK
         string payment_type_name
+        date effective_start_date
+        date effective_end_date
+        boolean is_current
+        string row_hash
     }
 ```
 
@@ -161,17 +177,22 @@ This creates 12 partitions for 2024 data, enabling:
 
 ### `dim_location`
 
-Geographic dimension representing NYC taxi zones.
+Geographic dimension representing NYC taxi zones. **Implements SCD Type 2** for historical tracking.
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `location_key` | INT | Primary key (same as TLC LocationID) |
+| `location_key` | INT | Natural key (same as TLC LocationID) |
 | `borough` | STRING | NYC borough (Manhattan, Brooklyn, Queens, Bronx, Staten Island, EWR) |
 | `zone_name` | STRING | Neighborhood/zone name |
 | `service_zone` | STRING | Service zone type (Yellow Zone, Boro Zone, Airports, EWR) |
+| `effective_start_date` | DATE | When this version became active |
+| `effective_end_date` | DATE | When superseded (NULL = current) |
+| `is_current` | BOOLEAN | Flag for current record |
+| `row_hash` | STRING | SHA-256 hash of tracked attributes |
 
 **Source**: `taxi_zone_lookup.csv` from NYC TLC  
-**Row Count**: 266 (265 zones + 1 unknown)
+**Row Count**: 266+ (265 zones + 1 unknown, plus historical versions)  
+**SCD Type**: 2 (tracks historical changes)
 
 **Special Values**:
 - `location_key = -1`: Unknown location (for NULL references)
@@ -228,12 +249,16 @@ Time-of-day dimension for hourly analysis.
 
 ### `dim_vendor`
 
-Taxi technology provider dimension.
+Taxi technology provider dimension. **Implements SCD Type 2** for historical tracking.
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `vendor_key` | INT | Primary key |
+| `vendor_key` | INT | Natural key |
 | `vendor_name` | STRING | Vendor name |
+| `effective_start_date` | DATE | When this version became active |
+| `effective_end_date` | DATE | When superseded (NULL = current) |
+| `is_current` | BOOLEAN | Flag for current record |
+| `row_hash` | STRING | SHA-256 hash of tracked attributes |
 
 **Reference Data**:
 
@@ -246,16 +271,21 @@ Taxi technology provider dimension.
 | -1 | Unknown |
 
 **Source**: Static mapping from TLC data dictionary  
-**Row Count**: 5
+**Row Count**: 5+  
+**SCD Type**: 2 (tracks historical changes)
 
 ### `dim_rate_code`
 
-Fare rate code dimension.
+Fare rate code dimension. **Implements SCD Type 2** for historical tracking.
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `rate_code_key` | INT | Primary key |
+| `rate_code_key` | INT | Natural key |
 | `rate_code_name` | STRING | Rate code description |
+| `effective_start_date` | DATE | When this version became active |
+| `effective_end_date` | DATE | When superseded (NULL = current) |
+| `is_current` | BOOLEAN | Flag for current record |
+| `row_hash` | STRING | SHA-256 hash of tracked attributes |
 
 **Reference Data**:
 
@@ -271,16 +301,21 @@ Fare rate code dimension.
 | -1 | Unknown |
 
 **Source**: Static mapping from TLC data dictionary  
-**Row Count**: 8
+**Row Count**: 8+  
+**SCD Type**: 2 (tracks historical changes)
 
 ### `dim_payment_type`
 
-Payment method dimension.
+Payment method dimension. **Implements SCD Type 2** for historical tracking.
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `payment_type_key` | INT | Primary key |
+| `payment_type_key` | INT | Natural key |
 | `payment_type_name` | STRING | Payment type description |
+| `effective_start_date` | DATE | When this version became active |
+| `effective_end_date` | DATE | When superseded (NULL = current) |
+| `is_current` | BOOLEAN | Flag for current record |
+| `row_hash` | STRING | SHA-256 hash of tracked attributes |
 
 **Reference Data**:
 
@@ -296,7 +331,8 @@ Payment method dimension.
 | -1 | Unknown |
 
 **Source**: Static mapping from TLC data dictionary  
-**Row Count**: 8
+**Row Count**: 8+  
+**SCD Type**: 2 (tracks historical changes)
 
 ---
 
@@ -401,29 +437,38 @@ JOIN dim_location do ON fact_trip.dropoff_location_key = do.location_key
 hash(VendorID, pickup_datetime, dropoff_datetime, PULocationID, DOLocationID)
 ```
 
-### Decision 6: CTAS (Create Table As Select) Approach
+### Decision 6: Incremental Updates with MERGE
 
-**Choice**: Drop and recreate tables on each run
-
-**Rationale**:
-- Simple idempotent operation
-- Appropriate for batch processing pattern
-- Full rebuild ensures data consistency
-- Suitable for historical data that doesn't change
-
-**Trade-offs**:
-- Not suitable for incremental updates
-- Requires full recompute on each run
-
-### Decision 7: No SCD (Slowly Changing Dimension) Tracking
-
-**Choice**: Type 1 SCD (overwrite) for all dimensions
+**Choice**: Use MERGE INTO for fact table, SCD Type 2 for dimensions
 
 **Rationale**:
-- Source data is immutable historical records
-- Dimension attributes (zone names, vendor names) are stable
-- No business requirement for historical dimension tracking
-- Simplifies model and queries
+- Prevents duplicate records on re-runs
+- Tracks historical changes in dimensions
+- Enables incremental processing
+- More efficient than full rebuild for large datasets
+
+**Implementation**:
+- Fact table: MERGE on `trip_key` (hash of natural keys)
+- Dimensions: SCD Type 2 with change detection via `row_hash`
+- Static dimensions (dim_date, dim_time): Full rebuild each run
+
+### Decision 7: SCD Type 2 for Dimensions
+
+**Choice**: Implement Type 2 SCD for reference dimensions
+
+**Rationale**:
+- Enables historical analysis of dimension changes
+- Maintains audit trail of attribute modifications
+- Uses `row_hash` for efficient change detection
+
+**SCD Type 2 Columns**:
+- `effective_start_date`: When this version became active
+- `effective_end_date`: When superseded (NULL = current)
+- `is_current`: Flag for current record
+- `row_hash`: SHA-256 hash of tracked attributes
+
+**Affected Dimensions**: dim_location, dim_vendor, dim_rate_code, dim_payment_type  
+**Static Dimensions**: dim_date, dim_time (regenerated each run, no SCD needed)
 
 ---
 
@@ -439,6 +484,7 @@ SELECT
 FROM dimensional.nyc_taxi.fact_trip f
 JOIN dimensional.nyc_taxi.dim_location pu 
     ON f.pickup_location_key = pu.location_key
+    AND pu.is_current = true
 GROUP BY pu.borough
 ORDER BY total_revenue DESC;
 ```
@@ -486,6 +532,7 @@ SELECT
 FROM dimensional.nyc_taxi.fact_trip f
 JOIN dimensional.nyc_taxi.dim_payment_type pt 
     ON f.payment_type_key = pt.payment_type_key
+    AND pt.is_current = true
 GROUP BY pt.payment_type_name
 ORDER BY trip_count DESC;
 ```
@@ -552,4 +599,5 @@ docker compose run --rm build-dimensional-model
 
 | Date | Version | Changes |
 |------|---------|---------|
+| 2026-01 | 2.0 | Added SCD Type 2 for dimensions, MERGE for fact table |
 | 2024-01 | 1.0 | Initial dimensional model release |
